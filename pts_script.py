@@ -1,11 +1,20 @@
 import sys
 import os
+import io
 import re
+import unicodedata
 from datetime import datetime, timedelta
+from xml.sax.saxutils import escape as xml_escape
 import pdfplumber
 import pandas as pd
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from PIL import Image as PILImage
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image as RLImage
 
 
 def obter_caminho_recurso(caminho_relativo):
@@ -45,6 +54,179 @@ def calcular_horas_jornada(inicio_str, fim_str):
     return total_horas
 
 
+def normalizar_texto(texto):
+    """Remove acentos, espaços extras e converte para minúsculas para comparação."""
+    texto_limpo = " ".join(str(texto).split())
+    nfkd = unicodedata.normalize("NFKD", texto_limpo)
+    sem_acento = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return sem_acento.lower()
+
+
+def extrair_colaboradores_pt(pdf, linhas_texto):
+    """Extrai nomes únicos de executantes e auxiliares de todas as páginas da PT."""
+    executantes = {}
+    auxiliares = {}
+    secao_atual = None
+
+    for pagina in pdf.pages:
+        tabelas = pagina.extract_tables() or []
+        for tabela in tabelas:
+            for linha in tabela:
+                if not linha:
+                    continue
+                celulas = [" ".join(str(c).split()) if c else "" for c in linha]
+                texto_linha = " ".join(c for c in celulas if c)
+                if not texto_linha:
+                    continue
+
+                norm_linha = normalizar_texto(texto_linha)
+
+                # Identifica mudança de seção de assinatura
+                if "assinatura de abertura" in norm_linha and "executante" in norm_linha:
+                    secao_atual = "executante"
+                    continue
+                if "assinatura de abertura" in norm_linha and "auxiliar" in norm_linha:
+                    secao_atual = "auxiliar"
+                    continue
+                if (
+                    "assinatura de abertura" in norm_linha
+                    or "assinatura de encerramento" in norm_linha
+                    or "assinatura de fechamento" in norm_linha
+                    or "lista de verificacao" in norm_linha
+                ):
+                    secao_atual = None
+                    continue
+
+                if secao_atual in ("executante", "auxiliar") and "assinado em:" in norm_linha:
+                    nome = celulas[0].strip() if celulas else ""
+                    if not nome:
+                        continue
+                    norm_nome = normalizar_texto(nome)
+                    if (
+                        "assinatura" in norm_nome
+                        or norm_nome == "funcao"
+                        or norm_nome.startswith("assinado em")
+                    ):
+                        continue
+
+                    if secao_atual == "executante":
+                        executantes.setdefault(norm_nome, nome)
+                    else:
+                        auxiliares.setdefault(norm_nome, nome)
+
+    # Fallback por texto caso o PDF não tenha bordas de tabela detectáveis
+    if not executantes and not auxiliares:
+        secao_atual = None
+        for i, linha in enumerate(linhas_texto):
+            norm_linha = normalizar_texto(linha)
+            if "assinatura de abertura" in norm_linha and "executante" in norm_linha:
+                secao_atual = "executante"
+                continue
+            if "assinatura de abertura" in norm_linha and "auxiliar" in norm_linha:
+                secao_atual = "auxiliar"
+                continue
+            if (
+                "assinatura de abertura" in norm_linha
+                or "assinatura de encerramento" in norm_linha
+                or "assinatura de fechamento" in norm_linha
+                or "lista de verificacao" in norm_linha
+                or norm_linha.startswith("pte ")
+            ):
+                secao_atual = None
+                continue
+
+            if secao_atual in ("executante", "auxiliar") and "assinado em:" in norm_linha and i > 0:
+                linha_anterior = linhas_texto[i - 1].strip()
+                norm_ant = normalizar_texto(linha_anterior)
+                if (
+                    linha_anterior
+                    and "assinatura" not in norm_ant
+                    and "assinado em:" not in norm_ant
+                ):
+                    nome = re.split(
+                        r'\s+(?:Operations\s*\||Analista|Tecnico|Técnico|Engenheiro|Operador|Eletricista|Mecanico|Mecânico|Soldador|Montador|Auxiliar|Ajudante)\b',
+                        linha_anterior,
+                        maxsplit=1
+                    )[0].strip()
+                    if nome:
+                        norm_nome = normalizar_texto(nome)
+                        if secao_atual == "executante":
+                            executantes.setdefault(norm_nome, nome)
+                        else:
+                            auxiliares.setdefault(norm_nome, nome)
+
+    return executantes, auxiliares
+
+
+def extrair_datas_pt(pdf, linhas_texto):
+    """Extrai datas planejadas e efetivas de início e fim usando tabelas da pág. 1 com fallback por texto."""
+    padrao_data = r'(?<![\d-])\d{2}/\d{2}/\d{4}\b'
+    inicio_plan, fim_plan, inicio_efet, fim_efet = "", "", "", ""
+
+    # 1. Tenta extrair diretamente das tabelas da primeira página (mais preciso)
+    if pdf.pages:
+        tabelas_p1 = pdf.pages[0].extract_tables() or []
+        for tabela in tabelas_p1:
+            for r_idx, linha in enumerate(tabela):
+                if not linha:
+                    continue
+                for c_idx, cel in enumerate(linha):
+                    if not cel:
+                        continue
+                    norm_cel = normalizar_texto(cel)
+                    texto_busca = str(cel)
+                    m = re.search(padrao_data, texto_busca)
+                    if not m and r_idx + 1 < len(tabela) and tabela[r_idx + 1] and c_idx < len(tabela[r_idx + 1]):
+                        cel_abaixo = tabela[r_idx + 1][c_idx]
+                        if cel_abaixo:
+                            m = re.search(padrao_data, str(cel_abaixo))
+
+                    data_encontrada = m.group(0) if m else ""
+                    if not data_encontrada:
+                        continue
+
+                    if "data/hora planejada inicio" in norm_cel and not inicio_plan:
+                        inicio_plan = data_encontrada
+                    elif "data/hora planejada fim" in norm_cel and not fim_plan:
+                        fim_plan = data_encontrada
+                    elif "data/hora efetiva inicio" in norm_cel and not inicio_efet:
+                        inicio_efet = data_encontrada
+                    elif "data/hora efetiva fim" in norm_cel and not fim_efet:
+                        fim_efet = data_encontrada
+
+    # 2. Fallback por texto (tratando quando início e fim aparecem na mesma linha)
+    for i, linha in enumerate(linhas_texto):
+        if i + 1 >= len(linhas_texto):
+            break
+        norm_linha = normalizar_texto(linha)
+        proxima = linhas_texto[i + 1]
+        datas_prox = re.findall(padrao_data, proxima)
+
+        if "data/hora planejada inicio" in norm_linha and "data/hora planejada fim" in norm_linha:
+            if len(datas_prox) >= 1 and not inicio_plan:
+                inicio_plan = datas_prox[0]
+            if len(datas_prox) >= 2 and not fim_plan:
+                fim_plan = datas_prox[1]
+        else:
+            if "data/hora planejada inicio" in norm_linha and datas_prox and not inicio_plan:
+                inicio_plan = datas_prox[0]
+            if "data/hora planejada fim" in norm_linha and datas_prox and not fim_plan:
+                fim_plan = datas_prox[0]
+
+        if "data/hora efetiva inicio" in norm_linha and "data/hora efetiva fim" in norm_linha:
+            if len(datas_prox) >= 1 and not inicio_efet:
+                inicio_efet = datas_prox[0]
+            if len(datas_prox) >= 2 and not fim_efet:
+                fim_efet = datas_prox[1]
+        else:
+            if "data/hora efetiva inicio" in norm_linha and datas_prox and not inicio_efet:
+                inicio_efet = datas_prox[0]
+            if "data/hora efetiva fim" in norm_linha and datas_prox and not fim_efet:
+                fim_efet = datas_prox[0]
+
+    return inicio_plan, fim_plan, inicio_efet, fim_efet
+
+
 def extrair_dados_pt_nestle(caminho_pdf):
     """Extrai dados específicos das PTs no padrão Nestlé."""
     texto_completo = ""
@@ -56,6 +238,9 @@ def extrair_dados_pt_nestle(caminho_pdf):
             if t:
                 texto_completo += t + "\n"
                 linhas_texto.extend([l.strip() for l in t.split('\n') if l.strip()])
+
+        executantes_dict, auxiliares_dict = extrair_colaboradores_pt(pdf, linhas_texto)
+        inicio_plan_val, fim_plan_val, inicio_efet_val, fim_efet_val = extrair_datas_pt(pdf, linhas_texto)
 
     # 1. ID PTe
     id_pte = re.search(r'ID da PTe\s*[:\n]?\s*(\d+)', texto_completo)
@@ -76,19 +261,9 @@ def extrair_dados_pt_nestle(caminho_pdf):
     )
     atividade_val = atividade.group(1).replace('\n', ' ').strip() if atividade else "N/A"
 
-    # 4. Datas/Horas
-    inicio_plan_val, fim_plan_val, inicio_efet_val = "", "", ""
-
-    for i, linha in enumerate(linhas_texto):
-        if "Data/Hora planejada inicio" in linha and i + 1 < len(linhas_texto):
-            inicio_plan_val = linhas_texto[i + 1]
-        elif "Data/Hora planejada fim" in linha and i + 1 < len(linhas_texto):
-            fim_plan_val = linhas_texto[i + 1]
-        elif "Data/Hora efetiva inicio" in linha and i + 1 < len(linhas_texto):
-            inicio_efet_val = linhas_texto[i + 1]
-
-    data_inicio_raw = inicio_efet_val if (inicio_efet_val and inicio_efet_val != "--") else inicio_plan_val
-    data_fim_raw = fim_plan_val
+    # 4. Datas/Horas (prioriza efetiva quando preenchida, senão usa planejada)
+    data_inicio_raw = inicio_efet_val if inicio_efet_val else inicio_plan_val
+    data_fim_raw = fim_efet_val if fim_efet_val else fim_plan_val
 
     m_ini = re.search(r'\d{2}/\d{2}/\d{4}', data_inicio_raw)
     m_fim = re.search(r'\d{2}/\d{2}/\d{4}', data_fim_raw)
@@ -96,22 +271,18 @@ def extrair_dados_pt_nestle(caminho_pdf):
     data_inicio_exibicao = m_ini.group(0) if m_ini else "N/A"
     data_fim_exibicao = m_fim.group(0) if m_fim else "N/A"
 
-    # 5. Contagem de Executantes
-    qte_executantes = 0
-    em_bloco_executantes = False
+    # 5. Contagem e Nomes de Executantes e Auxiliares (sem duplicidade)
+    executantes_nomes = list(executantes_dict.values())
+    auxiliares_nomes = list(auxiliares_dict.values())
 
-    for linha in linhas_texto:
-        if "Assinatura de abertura do(s) Executante(s)" in linha:
-            em_bloco_executantes = True
-            continue
-        if em_bloco_executantes and ("Assinatura de abertura do(s) Auxiliar(es)" in linha or "PTe Trabalho" in linha):
-            break
-        if em_bloco_executantes and "Assinado em:" in linha:
-            qte_executantes += 1
+    qtd_executantes = len(executantes_dict)
+    qtd_auxiliares = len(auxiliares_dict)
+    todos_colaboradores = set(executantes_dict.keys()) | set(auxiliares_dict.keys())
+    qtd_total_colaboradores = len(todos_colaboradores)
 
     # 6. Cálculos de Horas e H/H
     duracao_horas = calcular_horas_jornada(data_inicio_raw, data_fim_raw)
-    homem_hora = duracao_horas * qte_executantes
+    homem_hora = duracao_horas * qtd_total_colaboradores
 
     return {
         "Arquivo": os.path.basename(caminho_pdf),
@@ -120,10 +291,220 @@ def extrair_dados_pt_nestle(caminho_pdf):
         "Atividade": atividade_val,
         "Data Início": data_inicio_exibicao,
         "Data Fim": data_fim_exibicao,
-        "Qtd. Executantes": qte_executantes,
+        "Executantes": ", ".join(executantes_nomes) if executantes_nomes else "-",
+        "Qtd. Executantes": qtd_executantes,
+        "Auxiliares": ", ".join(auxiliares_nomes) if auxiliares_nomes else "-",
+        "Qtd. Auxiliares": qtd_auxiliares,
+        "Total Colaboradores": qtd_total_colaboradores,
         "Duração (Horas)": duracao_horas,
         "Homem-Hora (H/H)": homem_hora
     }
+
+
+def carregar_logo_pdf():
+    """Localiza e prepara a imagem da pasta assets para o canto superior direito do PDF."""
+    pastas_assets = [
+        obter_caminho_recurso("assets"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"),
+    ]
+    caminho_img = None
+    for pasta in pastas_assets:
+        if not os.path.isdir(pasta):
+            continue
+        # Prioriza PNG com transparência, depois JPG/JPEG
+        for nome in ("image1.png", "image1.jpg", "image1.jpeg"):
+            candidato = os.path.join(pasta, nome)
+            if os.path.exists(candidato):
+                caminho_img = candidato
+                break
+        if caminho_img:
+            break
+        # Caso a imagem tenha outro nome, pega a primeira imagem encontrada na pasta assets
+        for arq in sorted(os.listdir(pasta)):
+            if arq.lower().endswith((".png", ".jpg", ".jpeg")):
+                caminho_img = os.path.join(pasta, arq)
+                break
+        if caminho_img:
+            break
+
+    if not caminho_img:
+        return None
+
+    try:
+        with PILImage.open(caminho_img) as img:
+            img = img.convert("RGBA")
+            # Remove apenas margens 100% transparentes, se existirem
+            bbox = img.getbbox()
+            if bbox:
+                img = img.crop(bbox)
+
+            img.thumbnail((320, 320), PILImage.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+
+            larg_px, alt_px = img.size
+            altura_max = 18 * mm
+            largura_max = 45 * mm
+            escala = min(largura_max / larg_px, altura_max / alt_px)
+            return RLImage(buf, width=larg_px * escala, height=alt_px * escala)
+    except Exception as e:
+        print(f"Aviso: não foi possível carregar a imagem do cabeçalho: {e}")
+        return None
+
+
+def gerar_relatorio_pdf(df_final, caminho_pdf, resumo):
+    """Gera o relatório formatado em PDF (A4 paisagem) para leitura e auditoria."""
+    doc = SimpleDocTemplate(
+        caminho_pdf,
+        pagesize=landscape(A4),
+        leftMargin=10 * mm,
+        rightMargin=10 * mm,
+        topMargin=12 * mm,
+        bottomMargin=12 * mm,
+    )
+
+    estilos = getSampleStyleSheet()
+    estilo_titulo = ParagraphStyle(
+        "TituloRelatorio",
+        parent=estilos["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=13,
+        textColor=colors.HexColor("#315b2d"),
+        spaceAfter=4,
+    )
+    estilo_subtitulo = ParagraphStyle(
+        "SubtituloRelatorio",
+        parent=estilos["Normal"],
+        fontName="Helvetica",
+        fontSize=8.5,
+        textColor=colors.HexColor("#333333"),
+        spaceAfter=8,
+    )
+    estilo_cabecalho = ParagraphStyle(
+        "CabecalhoTabela",
+        parent=estilos["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=7,
+        leading=8.5,
+        textColor=colors.white,
+        alignment=1,
+    )
+    estilo_celula = ParagraphStyle(
+        "CelulaTabela",
+        parent=estilos["Normal"],
+        fontName="Helvetica",
+        fontSize=6.8,
+        leading=8.2,
+        textColor=colors.black,
+    )
+    estilo_celula_centro = ParagraphStyle(
+        "CelulaTabelaCentro",
+        parent=estilo_celula,
+        alignment=1,
+    )
+    estilo_total = ParagraphStyle(
+        "CelulaTotal",
+        parent=estilo_celula,
+        fontName="Helvetica-Bold",
+    )
+    estilo_total_centro = ParagraphStyle(
+        "CelulaTotalCentro",
+        parent=estilo_total,
+        alignment=1,
+    )
+
+    elementos = []
+    data_geracao = datetime.now().strftime("%d/%m/%Y %H:%M")
+    paragrafo_titulo = Paragraph("Relatório de Homem-Hora e Colaboradores — PTs", estilo_titulo)
+    paragrafo_subtitulo = Paragraph(
+        f"Gerado em: {data_geracao} &nbsp;|&nbsp; "
+        f"Total de PTs: <b>{resumo['total_pts']}</b> &nbsp;|&nbsp; "
+        f"Colaboradores: <b>{resumo['total_colaboradores']}</b> "
+        f"({resumo['total_executantes']} exec. + {resumo['total_auxiliares']} aux.) &nbsp;|&nbsp; "
+        f"Horas: <b>{resumo['total_horas']:.1f}h</b> &nbsp;|&nbsp; "
+        f"H/H Acumulado: <b>{resumo['total_hh']:.1f}</b>",
+        estilo_subtitulo,
+    )
+
+    logo_pdf = carregar_logo_pdf()
+    if logo_pdf is not None:
+        tabela_topo = Table(
+            [[[paragrafo_titulo, paragrafo_subtitulo], logo_pdf]],
+            colWidths=[230 * mm, 47 * mm],
+        )
+        tabela_topo.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (0, 0), "MIDDLE"),
+            ("VALIGN", (1, 0), (1, 0), "TOP"),
+            ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        elementos.append(tabela_topo)
+    else:
+        elementos.append(paragrafo_titulo)
+        elementos.append(paragrafo_subtitulo)
+
+    elementos.append(Spacer(1, 3 * mm))
+
+    colunas_config = [
+        ("Arquivo", "Arquivo", 24 * mm, False),
+        ("ID PTe", "ID PTe", 14 * mm, True),
+        ("Local", "Local", 22 * mm, False),
+        ("Atividade", "Atividade", 48 * mm, False),
+        ("Data Início", "Início", 16 * mm, True),
+        ("Data Fim", "Fim", 16 * mm, True),
+        ("Executantes", "Executantes", 41 * mm, False),
+        ("Qtd. Executantes", "Qtd. Exec.", 11 * mm, True),
+        ("Auxiliares", "Auxiliares", 33 * mm, False),
+        ("Qtd. Auxiliares", "Qtd. Aux.", 11 * mm, True),
+        ("Total Colaboradores", "Total Colab.", 13 * mm, True),
+        ("Duração (Horas)", "Horas", 13 * mm, True),
+        ("Homem-Hora (H/H)", "H/H", 15 * mm, True),
+    ]
+
+    dados_tabela = [
+        [Paragraph(xml_escape(titulo), estilo_cabecalho) for _, titulo, _, _ in colunas_config]
+    ]
+
+    ultima_linha_idx = len(df_final) - 1
+    for idx, row in df_final.iterrows():
+        eh_total = idx == ultima_linha_idx
+        linha_pdf = []
+        for col_df, _, _, centralizar in colunas_config:
+            valor = row.get(col_df, "-")
+            if isinstance(valor, float):
+                texto = f"{valor:.1f}"
+            else:
+                texto = str(valor) if pd.notna(valor) else "-"
+            if eh_total:
+                st = estilo_total_centro if centralizar else estilo_total
+            else:
+                st = estilo_celula_centro if centralizar else estilo_celula
+            linha_pdf.append(Paragraph(xml_escape(texto), st))
+        dados_tabela.append(linha_pdf)
+
+    larguras = [largura for _, _, largura, _ in colunas_config]
+    tabela = Table(dados_tabela, colWidths=larguras, repeatRows=1)
+
+    estilo_tabela = TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#315b2d")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#bdbdbd")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f4f7f4")]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#dce6dc")),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+    ])
+    tabela.setStyle(estilo_tabela)
+    elementos.append(tabela)
+
+    doc.build(elementos)
 
 
 class AplicativoPT:
@@ -140,7 +521,7 @@ class AplicativoPT:
                 print(f"Erro ao carregar o ícone: {e}")
 
         self.root.title("Extrator de Homem-Hora de PTs")
-        self.root.geometry("450x230")
+        self.root.geometry("470x285")
         self.root.config(bg=cor_fundo)
         self.root.resizable(False, False)
 
@@ -149,9 +530,22 @@ class AplicativoPT:
         self.style.theme_use('clam')
         self.style.configure('TFrame', background=cor_fundo)
         self.style.configure('TLabel', background=cor_fundo, foreground='white')
+        self.style.configure(
+            'TCheckbutton',
+            background=cor_fundo,
+            foreground='white',
+            font=("Arial", 9, "bold")
+        )
+        self.style.map(
+            'TCheckbutton',
+            background=[('active', cor_fundo)],
+            foreground=[('active', 'white')]
+        )
 
         # Variáveis
         self.caminho_pasta = tk.StringVar()
+        self.gerar_pdf = tk.BooleanVar(value=True)
+        self.gerar_excel = tk.BooleanVar(value=True)
 
         # Layout
         frame = ttk.Frame(root, padding="20", style='TFrame')
@@ -164,22 +558,45 @@ class AplicativoPT:
         ).pack(anchor=tk.W, pady=(0, 5))
 
         e_frame = ttk.Frame(frame, style='TFrame')
-        e_frame.pack(fill=tk.X, pady=(0, 15))
+        e_frame.pack(fill=tk.X, pady=(0, 12))
 
         ttk.Entry(e_frame, textvariable=self.caminho_pasta, width=45).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5)
         )
         ttk.Button(e_frame, text="Procurar...", command=self.selecionar_pasta).pack(side=tk.RIGHT)
 
-        self.btn_processar = ttk.Button(frame, text="Gerar Relatório Excel", command=self.processar)
-        self.btn_processar.pack(pady=10, fill=tk.X)
+        ttk.Label(
+            frame,
+            text="Formatos do relatório:",
+            font=("Arial", 9, "bold")
+        ).pack(anchor=tk.W, pady=(0, 4))
+
+        fmt_frame = ttk.Frame(frame, style='TFrame')
+        fmt_frame.pack(fill=tk.X, pady=(0, 12))
+
+        ttk.Checkbutton(
+            fmt_frame,
+            text="PDF (.pdf)",
+            variable=self.gerar_pdf,
+            style='TCheckbutton'
+        ).pack(side=tk.LEFT, padx=(0, 20))
+
+        ttk.Checkbutton(
+            fmt_frame,
+            text="Excel (.xlsx)",
+            variable=self.gerar_excel,
+            style='TCheckbutton'
+        ).pack(side=tk.LEFT)
+
+        self.btn_processar = ttk.Button(frame, text="Gerar Relatório", command=self.processar)
+        self.btn_processar.pack(pady=8, fill=tk.X)
 
         self.lbl_status = ttk.Label(
             frame,
             text="Status: Aguardando seleção da pasta.",
             font=("Arial", 9, "italic")
         )
-        self.lbl_status.pack(anchor=tk.W, pady=(10, 0))
+        self.lbl_status.pack(anchor=tk.W, pady=(8, 0))
 
     def selecionar_pasta(self):
         pasta = filedialog.askdirectory(title="Selecione a pasta com as PTs")
@@ -192,20 +609,54 @@ class AplicativoPT:
             messagebox.showwarning("Aviso", "Por favor, selecione uma pasta válida!")
             return
 
-        arquivos = [f for f in os.listdir(pasta) if f.lower().endswith('.pdf')]
+        salvar_pdf = self.gerar_pdf.get()
+        salvar_excel = self.gerar_excel.get()
+        if not salvar_pdf and not salvar_excel:
+            messagebox.showwarning("Aviso", "Selecione pelo menos um formato (PDF ou Excel)!")
+            return
+
+        arquivos = [
+            f for f in os.listdir(pasta)
+            if f.lower().endswith('.pdf') and f.lower().startswith('pt')
+        ]
         if not arquivos:
-            messagebox.showinfo("Informação", "Nenhum arquivo PDF encontrado na pasta selecionada.")
+            messagebox.showinfo(
+                "Informação",
+                "Nenhum arquivo PDF iniciado com 'PT' foi encontrado na pasta selecionada."
+            )
             return
 
-        arquivo_saida = filedialog.asksaveasfilename(
-            title="Salvar relatório Excel como",
-            defaultextension=".xlsx",
-            filetypes=[("Arquivo Excel", "*.xlsx")],
-            initialfile="relatorio_homem_hora.xlsx"
-        )
-
-        if not arquivo_saida:
-            return
+        if salvar_pdf and salvar_excel:
+            arquivo_base = filedialog.asksaveasfilename(
+                title="Escolha a pasta e o nome base do relatório (serão salvos .pdf e .xlsx)",
+                initialfile="relatorio_homem_hora",
+                filetypes=[("Relatório (PDF e Excel)", "*.*")]
+            )
+            if not arquivo_base:
+                return
+            caminho_sem_ext, _ = os.path.splitext(arquivo_base)
+            caminho_pdf = caminho_sem_ext + ".pdf"
+            caminho_excel = caminho_sem_ext + ".xlsx"
+        elif salvar_pdf:
+            caminho_pdf = filedialog.asksaveasfilename(
+                title="Salvar relatório PDF como",
+                defaultextension=".pdf",
+                filetypes=[("Arquivo PDF", "*.pdf")],
+                initialfile="relatorio_homem_hora.pdf"
+            )
+            if not caminho_pdf:
+                return
+            caminho_excel = None
+        else:
+            caminho_excel = filedialog.asksaveasfilename(
+                title="Salvar relatório Excel como",
+                defaultextension=".xlsx",
+                filetypes=[("Arquivo Excel", "*.xlsx")],
+                initialfile="relatorio_homem_hora.xlsx"
+            )
+            if not caminho_excel:
+                return
+            caminho_pdf = None
 
         self.lbl_status.config(text=f"Processando {len(arquivos)} arquivo(s)... Aguarde.")
         self.root.update()
@@ -215,7 +666,9 @@ class AplicativoPT:
             caminho = os.path.join(pasta, arq)
             try:
                 res = extrair_dados_pt_nestle(caminho)
-                dados_processados.append(res)
+                # Condição AND: arquivo iniciado com "PT" E contendo ID da PTe válido
+                if res.get("ID PTe") and res["ID PTe"] != "N/A":
+                    dados_processados.append(res)
             except Exception as e:
                 print(f"Erro no arquivo {arq}: {e}")
 
@@ -226,6 +679,8 @@ class AplicativoPT:
             total_horas = df["Duração (Horas)"].sum()
             total_hh = df["Homem-Hora (H/H)"].sum()
             total_executantes = df["Qtd. Executantes"].sum()
+            total_auxiliares = df["Qtd. Auxiliares"].sum()
+            total_colaboradores = df["Total Colaboradores"].sum()
             dias_trabalhados_estimados = round(total_horas / 8.8, 1) if total_horas > 0 else 0
 
             # Linha de fechamento
@@ -236,28 +691,58 @@ class AplicativoPT:
                 "Atividade": f"Total de Dias Úteis Estimados: ~{dias_trabalhados_estimados} dias",
                 "Data Início": "-",
                 "Data Fim": "-",
+                "Executantes": "-",
                 "Qtd. Executantes": total_executantes,
+                "Auxiliares": "-",
+                "Qtd. Auxiliares": total_auxiliares,
+                "Total Colaboradores": total_colaboradores,
                 "Duração (Horas)": total_horas,
                 "Homem-Hora (H/H)": total_hh
             }
 
             df_final = pd.concat([df, pd.DataFrame([linha_total])], ignore_index=True)
-            df_final.to_excel(arquivo_saida, index=False)
 
+            arquivos_gerados = []
+            try:
+                if caminho_excel:
+                    df_final.to_excel(caminho_excel, index=False)
+                    arquivos_gerados.append(f"• Excel: {caminho_excel}")
+
+                if caminho_pdf:
+                    resumo_pdf = {
+                        "total_pts": len(dados_processados),
+                        "total_colaboradores": int(total_colaboradores),
+                        "total_executantes": int(total_executantes),
+                        "total_auxiliares": int(total_auxiliares),
+                        "total_horas": float(total_horas),
+                        "total_hh": float(total_hh),
+                    }
+                    gerar_relatorio_pdf(df_final, caminho_pdf, resumo_pdf)
+                    arquivos_gerados.append(f"• PDF: {caminho_pdf}")
+            except Exception as e:
+                self.lbl_status.config(text="Erro ao salvar o relatório.")
+                messagebox.showerror("Erro ao Salvar", f"Não foi possível salvar o arquivo:\n{e}")
+                return
+
+            lista_salvos = "\n".join(arquivos_gerados)
             mensagem_sucesso = (
                 f"Relatório gerado com sucesso!\n\n"
                 f"• Total de PTs: {len(dados_processados)}\n"
+                f"• Total de Colaboradores: {total_colaboradores} ({total_executantes} executantes + {total_auxiliares} auxiliares)\n"
                 f"• Total de Horas: {total_horas:.1f} hrs\n"
                 f"• Dias Trabalhados (Estimados): ~{dias_trabalhados_estimados} dias\n"
                 f"• Homem-Hora Acumulado (H/H): {total_hh:.1f}\n\n"
-                f"Salvo em: {arquivo_saida}"
+                f"Arquivos salvos:\n{lista_salvos}"
             )
 
             self.lbl_status.config(text="Processamento concluído com sucesso!")
             messagebox.showinfo("Resumo do Fechamento", mensagem_sucesso)
         else:
-            self.lbl_status.config(text="Erro ao processar os arquivos.")
-            messagebox.showerror("Erro", "Não foi possível extrair dados dos arquivos fornecidos.")
+            self.lbl_status.config(text="Nenhuma PT válida encontrada.")
+            messagebox.showinfo(
+                "Informação",
+                "Nenhuma PT válida foi encontrada (o arquivo deve começar com 'PT' e conter 'ID da PTe')."
+            )
 
 
 if __name__ == "__main__":
