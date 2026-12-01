@@ -3,7 +3,7 @@ import os
 import io
 import re
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import date, datetime
 from xml.sax.saxutils import escape as xml_escape
 import pdfplumber
 import pandas as pd
@@ -28,30 +28,30 @@ def obter_caminho_recurso(caminho_relativo):
     return os.path.join(caminho_base, caminho_relativo)
 
 
-def calcular_horas_jornada(inicio_str, fim_str):
-    """Calcula horas com base em 9h (Seg-Qui) e 8h (Sexta)."""
-    padrao_data = r'(\d{2}/\d{2}/\d{4})'
-    match_inicio = re.search(padrao_data, inicio_str)
-    match_fim = re.search(padrao_data, fim_str) if fim_str else None
+def horas_jornada_dia(dt):
+    """Retorna as horas da jornada para uma data: 9h (Seg-Qui) e 8h (Sexta)."""
+    dia_semana = dt.weekday()
+    if dia_semana in [0, 1, 2, 3]:   # Segunda a Quinta (9h)
+        return 9.0
+    if dia_semana == 4:              # Sexta-feira (8h)
+        return 8.0
+    return 0.0
 
-    if not match_inicio:
-        return 0.0
 
-    dt_inicio = datetime.strptime(match_inicio.group(1), "%d/%m/%Y").date()
-    dt_fim = datetime.strptime(match_fim.group(1), "%d/%m/%Y").date() if match_fim else dt_inicio
-
+def calcular_horas_e_hh_por_dia(colaboradores_por_dia):
+    """Calcula duração total e H/H considerando apenas os dias com assinatura efetiva."""
     total_horas = 0.0
-    dt_atual = dt_inicio
+    total_hh = 0.0
 
-    while dt_atual <= dt_fim:
-        dia_semana = dt_atual.weekday()
-        if dia_semana in [0, 1, 2, 3]:   # Segunda a Quinta (9h)
-            total_horas += 9.0
-        elif dia_semana == 4:            # Sexta-feira (8h)
-            total_horas += 8.0
-        dt_atual += timedelta(days=1)
+    for dt in sorted(colaboradores_por_dia.keys()):
+        qtd_dia = len(colaboradores_por_dia[dt])
+        if qtd_dia <= 0:
+            continue
+        horas_dia = horas_jornada_dia(dt)
+        total_horas += horas_dia
+        total_hh += horas_dia * qtd_dia
 
-    return total_horas
+    return total_horas, total_hh
 
 
 def normalizar_texto(texto):
@@ -62,10 +62,51 @@ def normalizar_texto(texto):
     return sem_acento.lower()
 
 
+def _identificar_secao_assinatura(norm_linha):
+    """Identifica mudança de seção de assinatura de executantes/auxiliares (abertura ou revalidação)."""
+    eh_encerramento = (
+        "assinatura de encerramento" in norm_linha
+        or "assinatura de fechamento" in norm_linha
+    )
+    eh_abertura_ou_revalid = (
+        "assinatura de abertura" in norm_linha
+        or "assinatura de revalidacao" in norm_linha
+        or ("revalidacao" in norm_linha and "assinatura" in norm_linha)
+    )
+
+    if eh_abertura_ou_revalid and not eh_encerramento:
+        if "executante" in norm_linha:
+            return "executante"
+        if "auxiliar" in norm_linha:
+            return "auxiliar"
+        return "outra"
+
+    if (
+        eh_encerramento
+        or "lista de verificacao" in norm_linha
+        or norm_linha.startswith("pte ")
+    ):
+        return "outra"
+
+    return None
+
+
+def _extrair_data_assinatura(norm_linha):
+    """Extrai a data (objeto date) do trecho 'Assinado em: DD/MM/AAAA'."""
+    m = re.search(r'assinado em:\s*(\d{2}/\d{2}/\d{4})', norm_linha)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
 def extrair_colaboradores_pt(pdf, linhas_texto):
-    """Extrai nomes únicos de executantes e auxiliares de todas as páginas da PT."""
+    """Extrai nomes únicos de executantes e auxiliares e o mapa de colaboradores por dia efetivo."""
     executantes = {}
     auxiliares = {}
+    colaboradores_por_dia = {}
     secao_atual = None
 
     for pagina in pdf.pages:
@@ -81,20 +122,9 @@ def extrair_colaboradores_pt(pdf, linhas_texto):
 
                 norm_linha = normalizar_texto(texto_linha)
 
-                # Identifica mudança de seção de assinatura
-                if "assinatura de abertura" in norm_linha and "executante" in norm_linha:
-                    secao_atual = "executante"
-                    continue
-                if "assinatura de abertura" in norm_linha and "auxiliar" in norm_linha:
-                    secao_atual = "auxiliar"
-                    continue
-                if (
-                    "assinatura de abertura" in norm_linha
-                    or "assinatura de encerramento" in norm_linha
-                    or "assinatura de fechamento" in norm_linha
-                    or "lista de verificacao" in norm_linha
-                ):
-                    secao_atual = None
+                nova_secao = _identificar_secao_assinatura(norm_linha)
+                if nova_secao is not None:
+                    secao_atual = None if nova_secao == "outra" else nova_secao
                     continue
 
                 if secao_atual in ("executante", "auxiliar") and "assinado em:" in norm_linha:
@@ -114,25 +144,18 @@ def extrair_colaboradores_pt(pdf, linhas_texto):
                     else:
                         auxiliares.setdefault(norm_nome, nome)
 
+                    dt_ass = _extrair_data_assinatura(norm_linha)
+                    if dt_ass is not None:
+                        colaboradores_por_dia.setdefault(dt_ass, set()).add(norm_nome)
+
     # Fallback por texto caso o PDF não tenha bordas de tabela detectáveis
     if not executantes and not auxiliares:
         secao_atual = None
         for i, linha in enumerate(linhas_texto):
             norm_linha = normalizar_texto(linha)
-            if "assinatura de abertura" in norm_linha and "executante" in norm_linha:
-                secao_atual = "executante"
-                continue
-            if "assinatura de abertura" in norm_linha and "auxiliar" in norm_linha:
-                secao_atual = "auxiliar"
-                continue
-            if (
-                "assinatura de abertura" in norm_linha
-                or "assinatura de encerramento" in norm_linha
-                or "assinatura de fechamento" in norm_linha
-                or "lista de verificacao" in norm_linha
-                or norm_linha.startswith("pte ")
-            ):
-                secao_atual = None
+            nova_secao = _identificar_secao_assinatura(norm_linha)
+            if nova_secao is not None:
+                secao_atual = None if nova_secao == "outra" else nova_secao
                 continue
 
             if secao_atual in ("executante", "auxiliar") and "assinado em:" in norm_linha and i > 0:
@@ -155,7 +178,11 @@ def extrair_colaboradores_pt(pdf, linhas_texto):
                         else:
                             auxiliares.setdefault(norm_nome, nome)
 
-    return executantes, auxiliares
+                        dt_ass = _extrair_data_assinatura(norm_linha)
+                        if dt_ass is not None:
+                            colaboradores_por_dia.setdefault(dt_ass, set()).add(norm_nome)
+
+    return executantes, auxiliares, colaboradores_por_dia
 
 
 def extrair_datas_pt(pdf, linhas_texto):
@@ -239,8 +266,8 @@ def extrair_dados_pt_nestle(caminho_pdf):
                 texto_completo += t + "\n"
                 linhas_texto.extend([l.strip() for l in t.split('\n') if l.strip()])
 
-        executantes_dict, auxiliares_dict = extrair_colaboradores_pt(pdf, linhas_texto)
-        inicio_plan_val, fim_plan_val, inicio_efet_val, fim_efet_val = extrair_datas_pt(pdf, linhas_texto)
+        executantes_dict, auxiliares_dict, colaboradores_por_dia = extrair_colaboradores_pt(pdf, linhas_texto)
+        _, _, inicio_efet_val, fim_efet_val = extrair_datas_pt(pdf, linhas_texto)
 
     # 1. ID PTe
     id_pte = re.search(r'ID da PTe\s*[:\n]?\s*(\d+)', texto_completo)
@@ -261,17 +288,7 @@ def extrair_dados_pt_nestle(caminho_pdf):
     )
     atividade_val = atividade.group(1).replace('\n', ' ').strip() if atividade else "N/A"
 
-    # 4. Datas/Horas (prioriza efetiva quando preenchida, senão usa planejada)
-    data_inicio_raw = inicio_efet_val if inicio_efet_val else inicio_plan_val
-    data_fim_raw = fim_efet_val if fim_efet_val else fim_plan_val
-
-    m_ini = re.search(r'\d{2}/\d{2}/\d{4}', data_inicio_raw)
-    m_fim = re.search(r'\d{2}/\d{2}/\d{4}', data_fim_raw)
-
-    data_inicio_exibicao = m_ini.group(0) if m_ini else "N/A"
-    data_fim_exibicao = m_fim.group(0) if m_fim else "N/A"
-
-    # 5. Contagem e Nomes de Executantes e Auxiliares (sem duplicidade)
+    # 4. Contagem e Nomes de Executantes e Auxiliares (sem duplicidade)
     executantes_nomes = list(executantes_dict.values())
     auxiliares_nomes = list(auxiliares_dict.values())
 
@@ -280,9 +297,26 @@ def extrair_dados_pt_nestle(caminho_pdf):
     todos_colaboradores = set(executantes_dict.keys()) | set(auxiliares_dict.keys())
     qtd_total_colaboradores = len(todos_colaboradores)
 
-    # 6. Cálculos de Horas e H/H
-    duracao_horas = calcular_horas_jornada(data_inicio_raw, data_fim_raw)
-    homem_hora = duracao_horas * qtd_total_colaboradores
+    # Fallback caso haja colaboradores assinados sem data legível na linha de assinatura
+    if not colaboradores_por_dia and todos_colaboradores and inicio_efet_val:
+        m_efet_ini = re.search(r'\d{2}/\d{2}/\d{4}', inicio_efet_val)
+        if m_efet_ini:
+            dt_efet = datetime.strptime(m_efet_ini.group(0), "%d/%m/%Y").date()
+            colaboradores_por_dia[dt_efet] = set(todos_colaboradores)
+
+    # 5. Datas efetivas (somente dias com assinatura de executantes/auxiliares; fallback para efetiva da pág. 1)
+    if colaboradores_por_dia:
+        datas_efetivas = sorted(colaboradores_por_dia.keys())
+        data_inicio_exibicao = datas_efetivas[0].strftime("%d/%m/%Y")
+        data_fim_exibicao = datas_efetivas[-1].strftime("%d/%m/%Y")
+    else:
+        m_ini = re.search(r'\d{2}/\d{2}/\d{4}', inicio_efet_val) if inicio_efet_val else None
+        m_fim = re.search(r'\d{2}/\d{2}/\d{4}', fim_efet_val) if fim_efet_val else None
+        data_inicio_exibicao = m_ini.group(0) if m_ini else "N/A"
+        data_fim_exibicao = m_fim.group(0) if m_fim else data_inicio_exibicao
+
+    # 6. Cálculos de Horas e H/H dia a dia (apenas dias com assinatura efetiva)
+    duracao_horas, homem_hora = calcular_horas_e_hh_por_dia(colaboradores_por_dia)
 
     return {
         "Arquivo": os.path.basename(caminho_pdf),
@@ -673,6 +707,23 @@ class AplicativoPT:
                 print(f"Erro no arquivo {arq}: {e}")
 
         if dados_processados:
+            def _parse_data_ordenacao(valor):
+                try:
+                    return datetime.strptime(str(valor), "%d/%m/%Y").date()
+                except ValueError:
+                    return date.max
+
+            def _chave_ordenacao(item):
+                id_str = str(item.get("ID PTe", ""))
+                id_num = int(id_str) if id_str.isdigit() else 0
+                return (
+                    _parse_data_ordenacao(item.get("Data Início", "")),
+                    _parse_data_ordenacao(item.get("Data Fim", "")),
+                    id_num,
+                    str(item.get("Arquivo", "")).lower(),
+                )
+
+            dados_processados.sort(key=_chave_ordenacao)
             df = pd.DataFrame(dados_processados)
 
             # Cálculo dos Totalizadores
